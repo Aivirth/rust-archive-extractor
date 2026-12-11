@@ -99,6 +99,8 @@ pub struct RunSummary {
     pub not_started: usize,
     pub report_path: Option<PathBuf>,
     pub problems: Vec<String>,
+    /// Total problems before `problems` was truncated for display.
+    pub problems_total: usize,
 }
 
 impl RunSummary {
@@ -155,6 +157,7 @@ impl RunSummary {
                     .push(format!("{}: delete failed: {error}", result.display_name()));
             }
         }
+        summary.problems_total = summary.problems.len();
         summary.problems.truncate(10);
         summary
     }

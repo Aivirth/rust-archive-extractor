@@ -77,5 +77,17 @@ Re-running the same command over the same **Input folder** so that already-extra
 _Avoid_: Retry, restart
 
 **Run**:
-One scan-and-extract pass over one **Input folder**. A single TUI invocation can contain several runs when the **Input folder** is changed.
+One scan-and-extract pass over one **Input folder**. A single TUI invocation can contain several runs, each confirmed from the **Setup screen**.
 _Avoid_: Session, job, batch
+
+**Setup screen**:
+The pre-**Run** TUI screen where the **Input folder** and **Run options** are reviewed and the **Run** is confirmed.
+_Avoid_: GUI, start page, settings
+
+**Run options**:
+The choices that shape a **Run**: recursive scanning, overwrite, delete-source, jobs, and report path.
+_Avoid_: Settings, config, flags
+
+**TUI dashboard**:
+The live progress view shown once a **Run** starts: archive table, detail, issues, and summary.
+_Avoid_: GUI, interface

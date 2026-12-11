@@ -34,8 +34,11 @@ pub fn run(config: &Config) -> Result<RunOutcome> {
     run_with_observer(config, control, &mut HeadlessObserver)
 }
 
-/// Run with an externally owned control handle and observer. The TUI uses this
-/// to drive pause/stop and receive live events.
+/// Run with an externally owned control handle and observer.
+///
+/// Headless execution scans and extracts in one call. The TUI does not use
+/// this path: it scans for the Setup screen preview and then calls
+/// [`extract_scanned`] with the exact candidate set the user confirmed.
 pub fn run_with_observer(
     config: &Config,
     control: Arc<RunControl>,
@@ -45,34 +48,52 @@ pub fn run_with_observer(
         return crate::dry_run::run(config);
     }
 
+    let scanned = scan::scan(&config.input, config.recursive);
+    extract_scanned(config, control, observer, scanned)
+}
+
+/// Extract an already scanned candidate set, reporting progress to `observer`.
+///
+/// The TUI calls this after the Setup screen has shown the user exactly which
+/// archives will be processed. Scan warnings are replayed so the dashboard's
+/// issues pane sees the same problems the preview showed.
+pub fn extract_scanned(
+    config: &Config,
+    control: Arc<RunControl>,
+    observer: &mut dyn RunObserver,
+    scanned: scan::ScanOutcome,
+) -> Result<RunOutcome> {
+    let scan::ScanOutcome {
+        candidates,
+        warnings,
+    } = scanned;
+
     let mut report = match &config.report {
         Some(path) => Some(ReportWriter::create(path)?),
         None => None,
     };
     let report_path = report.as_ref().map(|writer| writer.path().to_path_buf());
 
-    let scanned = scan::scan(&config.input, config.recursive);
-    for warning in &scanned.warnings {
+    for warning in &warnings {
         observer.event(&RunEvent::ScanWarning {
             path: warning.path.clone(),
             message: warning.message.clone(),
         });
     }
     observer.event(&RunEvent::ScanFinished {
-        candidates: scanned.candidates.clone(),
+        candidates: candidates.clone(),
     });
-    if scanned.candidates.is_empty() {
+    if candidates.is_empty() {
         observer.no_archives();
         return Ok(RunOutcome::Clean);
     }
 
-    let total = scanned.candidates.len();
+    let total = candidates.len();
     install_signal_handler();
     publish_signal_control(&control);
 
     let queue = Arc::new(Mutex::new(
-        scanned
-            .candidates
+        candidates
             .into_iter()
             .enumerate()
             .map(|(index, candidate)| (index + 1, candidate))

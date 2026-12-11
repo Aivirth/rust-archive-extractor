@@ -11,9 +11,10 @@ resumes: an existing file with the expected size is trusted and not rewritten
 (see `--overwrite`). `--delete-source` removes only sources whose extraction is
 clean and verified.
 
-The default interface is a passive ratatui dashboard. `--no-tui` (or a
-non-TTY environment) produces line-oriented output, and `--report` writes a
-durable JSONL record.
+The default interface opens a ratatui **Setup screen**: review the folder and
+options, scan a preview, then press Start. The dashboard follows the run.
+`--no-tui` (or a non-TTY environment) starts immediately with line-oriented
+output, and `--report` writes a durable JSONL record.
 
 ## Build
 
@@ -85,12 +86,16 @@ archive-extractor --dry-run ~/archives
 archive-extractor --dry-run --delete-source ~/archives   # show would-delete column
 ```
 
+With a TUI terminal, the command opens the Setup screen and nothing is
+extracted until Start. `--no-tui` skips the Setup screen and starts at once.
+`--dry-run` is always headless and is not shown in the Setup screen.
+
 Exit codes:
 
 | Code | Meaning |
 |---|---|
-| `0` | Every archive clean, no archives found, or a successful dry run |
-| `1` | At least one partial/failed archive, a failed source deletion, or an interruption |
+| `0` | Every archive clean, no archives found, a successful dry run, or no run was started in the TUI |
+| `1` | The most recent run had partial/failed archives, a failed source deletion, or was interrupted |
 | `2` | Fatal error: invalid input, report failure, disk full, terminal failure |
 
 ## Supported formats
@@ -191,34 +196,85 @@ deleted. Checksum-less xz/zstd archives are also kept.
 
 ## TUI
 
-Run without `--no-tui` in a terminal of at least 70×18. If `INPUT` is omitted,
-the current folder is scanned. The dashboard shows:
+Run without `--no-tui` in a terminal of at least 70×18. The app opens the
+**Setup screen** first; nothing is extracted until you press Start. If `INPUT`
+is omitted, the current folder is the initial input folder.
 
-- a header with the input folder, archive counts, progress, workers, and state;
-- an archive table (name, format, textual status, entries, skipped);
+### Setup screen
+
+- **Input folder**: type a path (a leading `~` is expanded) or press Browse to
+  pick a folder.
+- **Options**: Recursive, Overwrite, Delete source, Jobs, and Report path.
+  `--jobs` defaults to `min(4, CPUs)`; the field accepts any positive number and
+  `+` / `-` adjust it.
+- **Delete source** shows a warning while it is on. The verification-tier rules
+  still keep unverified sources.
+- **Report** is optional: empty means no report. An existing file is
+  overwritten and the warning appears before Start.
+- **Scan** is a manual preview. It shows the archive count, a format breakdown,
+  and scan warnings. Changing the input folder or Recursive discards the
+  preview.
+- **Start** confirms the run. With a fresh preview, exactly the previewed
+  archives are extracted. Without one, Start scans first and then runs. A scan
+  that finds no archives stays on the Setup screen.
+- An invalid input folder, jobs value, or report path shows an inline error and
+  nothing starts.
+
+Setup keys:
+
+| Key | Action |
+|---|---|
+| `Tab` / `Shift+Tab` | Move focus |
+| `Space` / `Enter` | Toggle or activate the focused control; in a text field, Enter moves focus |
+| `Ctrl+Enter` | Start from any field |
+| `F5` | Scan preview |
+| `Esc` | Cancel a scan/picker/help, then return to the summary or quit |
+| `Ctrl+Q` | Quit from any field |
+| `?` | Help |
+
+Mouse clicks work on the Setup screen and in the folder picker. Mouse capture
+is disabled while the dashboard is visible, so native terminal text selection
+keeps working there.
+
+The folder picker starts at the current input folder. Use `↑`/`↓` or `j`/`k`,
+`Enter` to open a directory, `Backspace` to go up, `/` to filter, `.` to show
+hidden files, `s` or **Use this folder** to choose the current directory, and
+`Esc` to cancel. (`Ctrl+Enter` also selects where the terminal reports that
+modifier.)
+
+### Dashboard
+
+After Start, the dashboard shows:
+
+- a header with the input folder, archive counts, progress, jobs, state, and the
+  active Run options;
+- an archive table (name, status, entries, skipped; the format column is
+  dropped at very narrow widths and remains visible in the detail pane);
 - a detail pane for the selected archive;
-- an issues pane with recent skips and errors;
+- an issues pane with recent skips and errors, colored by severity;
 - a footer with key hints.
 
-Statuses are textual: `PENDING`, `RUN`, `OK`, `UNVERIFIED`, `PARTIAL`, `FAILED`.
+Statuses are textual: `PENDING`, `RUN`, `OK`, `UNVERIFIED`, `PARTIAL`, `FAILED`,
+each with a glyph. Colors are semantic ANSI-16 and follow the terminal theme.
+`NO_COLOR` disables color while keeping glyphs, bold, and reverse video; color
+is never the only signal.
 
-Keys:
+Dashboard keys:
 
 | Key | Action |
 |---|---|
 | `q`, `Esc`, `Ctrl-C` | Graceful stop; on the summary, exit |
-| `r` | Change the input folder and start a new run |
+| `r` | Stop if needed and open the Setup screen again |
 | `p` | Pause / resume |
 | `↑`/`↓`, `j`/`k` | Select an archive |
 | `PgUp`/`PgDn` | Jump ten archives |
 | `Home`/`End` | First / last archive |
 | `?` | Toggle help |
 
-Press `r` at any time to change the input folder. Type a path (a leading `~`
-is expanded) and press Enter; Esc cancels. If a run is in progress, it stops
-first and lets in-flight entries finish, then the new run starts with the same
-options. Changing the folder starts a new run, so `--report` is recreated for
-that run.
+Every new Run goes through Setup, including one for a different folder. Press
+`r` during a run to stop it and open Setup; the screen shows a "Stopping current
+run…" banner and disables Scan/Start until in-flight entries finish. Nothing
+starts automatically after that.
 
 Stopping lets in-flight entries finish, marks unfinished archives partial,
 keeps their sources, and shows the summary. The summary stays until `q`. A
@@ -227,6 +283,8 @@ going. If stdin/stdout is not a TTY or `TERM=dumb`, line output is used
 automatically.
 
 ## Headless output
+
+Headless mode skips the Setup screen and starts immediately.
 
 ```text
 [ 1/57] photos.zip (zip) -> /data/photos/
@@ -240,10 +298,11 @@ stderr. The report, when requested, is the durable record.
 
 ## JSONL report
 
-`--report PATH` creates/truncates the file at run start, creates parent
-directories, and writes one compact JSON object per archive that started, in
-completion order, flushing after each record. Paths are absolute. Timestamps
-are RFC 3339 UTC.
+`--report PATH` (or the Setup screen's Report field) creates/truncates the file
+at run start, creates parent directories, and writes one compact JSON object
+per archive that started, in completion order, flushing after each record.
+Each Run recreates the report. Paths are absolute. Timestamps are RFC 3339
+UTC.
 
 ```json
 {"archive":"/data/photos.zip","output":"/data/photos","format":"zip","status":"partial","verification_tier":"per-entry","verification_complete":true,"entries_total":120,"entries_ok":117,"entries_resumed":0,"entries_skipped":3,"skipped":[{"path":"img/0007.jpg","reason":"crc","detail":"CRC32 mismatch"}],"source_deleted":false,"delete_error":null,"error":null,"started_at":"2026-12-11T12:00:00Z","duration_ms":1234}
@@ -262,6 +321,9 @@ are RFC 3339 UTC.
 
 ## Limitations
 
+- No configuration file: Run options last for the session and start from the
+  CLI flags on each launch.
+- `--dry-run` is headless-only; it is not exposed in the Setup screen.
 - No recursive extraction of archives found inside archives.
 - No multipart archives.
 - No exotic containers (cab, iso, arj, lzh, cpio, rpm, xar, wim, dmg).
@@ -275,6 +337,6 @@ are RFC 3339 UTC.
 
 ## Third-party notices
 
-RAR support embeds the UnRAR C++ source through the `unrar` crate. Its license
-and the attribution for the RAR test fixtures are in
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+RAR support embeds the UnRAR C++ source through the `unrar` crate. The TUI
+uses `ratatui-interact`. Both licenses and the attribution for the RAR test
+fixtures are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

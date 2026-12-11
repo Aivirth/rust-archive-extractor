@@ -359,6 +359,21 @@ archive-extractor --dry-run ~/archives
 
 ## 14. TUI
 
+### 14.0 Setup screen
+
+The TUI opens on a **Setup screen**; no archive is extracted until the user
+presses Start. Headless execution (`--no-tui`, a non-TTY, or `TERM=dumb`) skips
+the setup and starts immediately. Every new **Run** — including one started
+after changing the folder — returns to setup and requires a new confirmation.
+
+The setup exposes the **Run options** (input folder, recursive, overwrite,
+delete-source, jobs, report path), validates input, jobs, and report errors
+inline, and has a manual Scan preview. A fresh preview is the exact candidate
+set the confirmed **Run** extracts; a stale preview is discarded and Start scans
+again. The folder picker chooses a directory; files are context, not choices.
+Delete-source shows a warning but needs no second modal. See ADR 0006 and issue
+14.
+
 ### 14.1 Layout
 
 ```
@@ -378,17 +393,32 @@ archive-extractor --dry-run ~/archives
 └──────────────────────────────────────────────────────────────────┘
 ```
 
-- Header: input folder, archive counts, overall archive progress, worker count, run state.
-- Archive table: archive name, format, status, entries done/total when known, skipped count. Selection follows the arrow keys.
-- Detail pane: source path, output path, verification tier and completeness, current entry, ok/resumed/skipped counts, deletion state, last error.
-- Issues pane: the most recent skipped entries and archive errors, with reason and path.
+- Header: input folder, archive counts, overall archive progress, worker count, run state, and the active Run options.
+- Archive table: archive name, format, status, entries done/total when known, skipped count. The format column is dropped when the table is too narrow; the detail pane still shows it. Selection follows the arrow keys.
+- Detail pane: errors first, then source path, output path, verification tier and completeness, ok/resumed/skipped counts, current entry, deletion state, and duration.
+- Issues pane: the most recent skipped entries and archive errors, with reason, path, and severity coloring.
 - Footer: key hints.
-- Status labels are textual (`PENDING`, `RUN`, `OK`, `UNVERIFIED`, `PARTIAL`, `FAILED`), not color-only.
+- Status labels are textual (`PENDING`, `RUN`, `OK`, `UNVERIFIED`, `PARTIAL`, `FAILED`), each with a glyph, not color-only.
+- Colors are semantic ANSI-16 roles; `NO_COLOR` disables color while keeping glyphs, bold, and reverse video.
 - If the terminal is smaller than 70×18, show a centered "Terminal too small" message and keep the run going.
+- Mouse capture is enabled on the Setup screen and folder picker only; the dashboard keeps native terminal text selection.
 
 ### 14.2 Keys
 
+Setup:
+
+- `Tab` / `Shift+Tab`: move focus.
+- `Space` / `Enter`: toggle or activate the focused control; Enter in a text field moves focus.
+- `Ctrl+Enter`: start from any field where the terminal reports the modifier.
+- `F5`: scan preview.
+- `Esc`: cancel a scan/picker/help, then return to the summary or quit.
+- `Ctrl+Q`: quit from any field.
+- `?`: help overlay.
+
+Run:
+
 - `q`, `Esc`, `Ctrl-C`: graceful stop; on the summary screen, exit.
+- `r`: stop if needed and open the Setup screen again.
 - `p`: pause/resume.
 - `↑`/`↓`, `j`/`k`: select an archive.
 - `PgUp`/`PgDn`, `Home`/`End`: scroll/select.
@@ -397,7 +427,7 @@ archive-extractor --dry-run ~/archives
 
 ### 14.3 Completion
 
-- On normal completion, show a summary overlay: archive counts by status, total entries, skipped/failed counts, source deletions and keeps, report path if any, and the first 10 problems.
+- On normal completion, show a summary overlay: archive counts by status, total entries, skipped/failed counts, source deletions and keeps, report path if any, and the first few problems with a count of the rest.
 - The summary stays until the user presses `q`.
 - On a fatal error, restore the terminal and print the error to stderr; exit 2.
 - Install a panic hook that restores the terminal before the default panic output.
@@ -525,9 +555,10 @@ Generate fixtures in tests rather than checking in most binaries:
 
 ### 18.3 TUI tests
 
-- Render states with `ratatui::backend::TestBackend`: running, paused, stopping, summary, help, too-small, fatal.
-- Assert that status labels are textual and that the summary lists problems and the report path.
-- Key handling unit tests: q/p/arrows/?.
+- Render states with `ratatui::backend::TestBackend`: Setup at 70×18 and wider, preview, stopping banner, folder picker, running, paused, stopping, summary, help, too-small.
+- Assert that status labels are textual, status colors reach the buffer, and the summary lists problems and the report path.
+- Setup unit tests: focus order, jobs/report validation, stale-preview invalidation, zero-archive guard, pending start, picker selection, `NO_COLOR`, mouse click mapping.
+- Key handling unit tests: setup Tab/Space/Enter/Esc/Ctrl+Q and run q/p/arrows/r/?.
 
 ### 18.4 Acceptance
 
@@ -550,6 +581,7 @@ Generate fixtures in tests rather than checking in most binaries:
 | `zstd` | 0.14.5 | default | zstd |
 | `unrar` | 0.5.8 | optional, default feature `rar` | rar |
 | `ratatui` | 0.30.2 | default | TUI |
+| `ratatui-interact` | 0.5.4 | `filesystem` | TUI inputs, folder picker, focus, mouse |
 | `crossterm` | 0.29.0 | default | terminal events |
 | `clap` | 4.6.10 | `derive` | CLI |
 | `serde` | 1.0.230 | `derive` | report types |

@@ -75,6 +75,34 @@ pub fn resolve_folder(input: &Path) -> anyhow::Result<PathBuf> {
         .with_context(|| format!("cannot resolve input folder {}", input.display()))
 }
 
+/// Validate a typed input folder, expanding a leading `~` first.
+///
+/// Used by the TUI Setup screen, where the folder is typed rather than passed
+/// by the shell.
+pub fn resolve_input(text: &str) -> anyhow::Result<PathBuf> {
+    resolve_folder(&expand_tilde(text))
+}
+
+/// Expand a leading `~` so typed folders behave like shell input.
+pub fn expand_tilde(text: &str) -> PathBuf {
+    if let Some(home) = home_dir() {
+        if text == "~" {
+            return home;
+        }
+        if let Some(rest) = text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\")) {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(text)
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Resolved options for one run.
 #[derive(Debug, Clone)]
 pub struct Config {

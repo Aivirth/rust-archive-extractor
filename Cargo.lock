@@ -121,6 +121,7 @@ dependencies = [
  "ctrlc",
  "flate2",
  "ratatui",
+ "ratatui-interact",
  "serde",
  "serde_json",
  "sevenz-rust2",
@@ -1510,6 +1511,18 @@ dependencies = [
  "crossterm",
  "instability",
  "ratatui-core",
+]
+
+[[package]]
+name = "ratatui-interact"
+version = "0.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "190ecbe884e294306784959f5fec6e2570badc7a0298d150f6b2ba8927c62a1b"
+dependencies = [
+ "crossterm",
+ "ratatui",
+ "regex",
+ "unicode-width",
 ]
 
 [[package]]

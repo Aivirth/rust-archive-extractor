@@ -1,9 +1,12 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
-use crate::cli::resolve_folder;
+use crate::cli::Config;
 use crate::events::{ArchiveResult, ArchiveStarted, RunEvent, RunSummary, skip_summary};
 use crate::model::{Candidate, Format, OutputKind, VerificationTier};
+use crate::tui::file_picker::FilePicker;
+use crate::tui::setup::SetupState;
+use crate::tui::theme::AppTheme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiStatus {
@@ -25,6 +28,47 @@ impl UiStatus {
             Self::Unverified => "UNVERIFIED",
             Self::Partial => "PARTIAL",
             Self::Failed => "FAILED",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueLevel {
+    Note,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct Issue {
+    pub level: IssueLevel,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppMode {
+    #[default]
+    Setup,
+    Dashboard,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunOptionsView {
+    pub recursive: bool,
+    pub overwrite: bool,
+    pub delete_source: bool,
+    pub jobs: usize,
+    pub report: Option<PathBuf>,
+}
+
+impl RunOptionsView {
+    fn from_config(config: &Config) -> Self {
+        Self {
+            recursive: config.recursive,
+            overwrite: config.overwrite,
+            delete_source: config.delete_source,
+            jobs: config.jobs.get(),
+            report: config.report.clone(),
         }
     }
 }
@@ -91,8 +135,15 @@ impl ArchiveRow {
 }
 
 pub struct App {
+    pub mode: AppMode,
+    pub theme: AppTheme,
+    pub setup: SetupState,
+    pub picker: Option<FilePicker>,
+
+    // Dashboard state for the current (or most recent) Run.
     pub input: PathBuf,
     pub jobs: usize,
+    pub run_options: RunOptionsView,
     pub rows: Vec<ArchiveRow>,
     pub selected: usize,
     pub paused: bool,
@@ -102,28 +153,23 @@ pub struct App {
     pub help: bool,
     pub fatal: Option<String>,
     pub summary: Option<RunSummary>,
-    pub issues: VecDeque<String>,
+    pub issues: VecDeque<Issue>,
     pub total_candidates: usize,
     pub completed: usize,
     pub report_path: Option<PathBuf>,
     pub no_archives: bool,
-    /// Root requested while a run is still stopping; applied when it finishes.
-    pub pending_root: Option<PathBuf>,
-    /// Open change-root prompt. While open it captures all key presses.
-    pub root_prompt: Option<RootPrompt>,
-}
-
-#[derive(Debug, Default)]
-pub struct RootPrompt {
-    pub text: String,
-    pub error: Option<String>,
 }
 
 impl App {
-    pub fn new(input: PathBuf) -> Self {
+    pub fn new(config: &Config) -> Self {
         Self {
-            input,
-            jobs: 1,
+            mode: AppMode::Setup,
+            theme: AppTheme::detect(),
+            setup: SetupState::from_config(config),
+            picker: None,
+            input: config.input.clone(),
+            jobs: config.jobs.get(),
+            run_options: RunOptionsView::from_config(config),
             rows: Vec::new(),
             selected: 0,
             paused: false,
@@ -138,15 +184,54 @@ impl App {
             completed: 0,
             report_path: None,
             no_archives: false,
-            pending_root: None,
-            root_prompt: None,
         }
+    }
+
+    /// Enter the dashboard for a newly confirmed Run.
+    pub fn begin_dashboard(&mut self, config: &Config) {
+        self.mode = AppMode::Dashboard;
+        self.picker = None;
+        self.input = config.input.clone();
+        self.jobs = config.jobs.get();
+        self.run_options = RunOptionsView::from_config(config);
+        self.rows.clear();
+        self.selected = 0;
+        self.paused = false;
+        self.stopping = false;
+        self.finished = false;
+        self.help = false;
+        self.fatal = None;
+        self.summary = None;
+        self.issues.clear();
+        self.total_candidates = 0;
+        self.completed = 0;
+        self.report_path = None;
+        self.no_archives = false;
+        self.setup.waiting_for_stop = false;
+        self.setup.pending_start = false;
+    }
+
+    /// Show the Setup screen without discarding the previous Run's state.
+    pub fn open_setup(&mut self) {
+        self.mode = AppMode::Setup;
+        self.picker = None;
+        self.help = false;
+    }
+
+    /// Return from Setup to the dashboard or its summary.
+    pub fn return_to_dashboard(&mut self) {
+        self.mode = AppMode::Dashboard;
+        self.picker = None;
+        self.help = false;
     }
 
     pub fn handle_event(&mut self, event: &RunEvent) {
         match event {
             RunEvent::ScanWarning { path, message } => {
-                self.push_issue(format!("warning: {}: {message}", path.display()));
+                self.push_issue(
+                    IssueLevel::Warning,
+                    format!("scan: {}: {message}", path.display()),
+                );
             }
             RunEvent::ScanFinished { candidates } => {
                 self.total_candidates = candidates.len();
@@ -255,25 +340,33 @@ impl App {
             row.duration_ms = u64::try_from(result.duration.as_millis()).unwrap_or(u64::MAX);
         }
         for skipped in &result.skipped {
-            self.push_issue(format!(
-                "{}: {}",
-                result.display_name(),
-                skip_summary(skipped)
-            ));
+            self.push_issue(
+                IssueLevel::Warning,
+                format!("{}: {}", result.display_name(), skip_summary(skipped)),
+            );
         }
         for warning in &result.warnings {
-            self.push_issue(format!("{}: {warning}", result.display_name()));
+            self.push_issue(
+                IssueLevel::Warning,
+                format!("{}: {warning}", result.display_name()),
+            );
         }
         if let Some(error) = &result.error {
-            self.push_issue(format!("{}: {error}", result.display_name()));
+            self.push_issue(
+                IssueLevel::Error,
+                format!("{}: {error}", result.display_name()),
+            );
         }
         if let Some(error) = &result.delete_error {
-            self.push_issue(format!("{}: delete failed: {error}", result.display_name()));
+            self.push_issue(
+                IssueLevel::Error,
+                format!("{}: delete failed: {error}", result.display_name()),
+            );
         }
     }
 
-    fn push_issue(&mut self, issue: String) {
-        self.issues.push_back(issue);
+    pub fn push_issue(&mut self, level: IssueLevel, text: String) {
+        self.issues.push_back(Issue { level, text });
         while self.issues.len() > 200 {
             self.issues.pop_front();
         }
@@ -281,58 +374,6 @@ impl App {
 
     pub fn selected_row(&self) -> Option<&ArchiveRow> {
         self.rows.get(self.selected)
-    }
-
-    pub fn open_root_prompt(&mut self) {
-        self.root_prompt = Some(RootPrompt::default());
-    }
-
-    pub fn close_root_prompt(&mut self) {
-        self.root_prompt = None;
-    }
-
-    pub fn root_prompt_push(&mut self, character: char) {
-        if let Some(prompt) = self.root_prompt.as_mut() {
-            prompt.text.push(character);
-            prompt.error = None;
-        }
-    }
-
-    pub fn root_prompt_backspace(&mut self) {
-        if let Some(prompt) = self.root_prompt.as_mut() {
-            prompt.text.pop();
-            prompt.error = None;
-        }
-    }
-
-    pub fn root_prompt_clear(&mut self) {
-        if let Some(prompt) = self.root_prompt.as_mut() {
-            prompt.text.clear();
-            prompt.error = None;
-        }
-    }
-
-    /// Validate the typed folder. On success the prompt closes and the new
-    /// canonical root is returned; on failure the prompt stays open with the
-    /// reason shown below the input.
-    pub fn submit_root_prompt(&mut self) -> Option<PathBuf> {
-        let text = self.root_prompt.as_ref()?.text.trim().to_owned();
-        if text.is_empty() {
-            self.root_prompt = None;
-            return None;
-        }
-        match resolve_folder(&expand_tilde(&text)) {
-            Ok(path) => {
-                self.root_prompt = None;
-                Some(path)
-            }
-            Err(error) => {
-                if let Some(prompt) = self.root_prompt.as_mut() {
-                    prompt.error = Some(format!("{error:#}"));
-                }
-                None
-            }
-        }
     }
 
     pub fn select_next(&mut self) {
@@ -389,22 +430,118 @@ impl App {
     }
 }
 
-/// Expand a leading `~` so typed folders behave like shell input.
-fn expand_tilde(text: &str) -> PathBuf {
-    if let Some(home) = home_dir() {
-        if text == "~" {
-            return home;
-        }
-        if let Some(rest) = text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\")) {
-            return home.join(rest);
-        }
+#[cfg(test)]
+pub fn test_config(input: PathBuf) -> Config {
+    Config {
+        input,
+        recursive: false,
+        overwrite: false,
+        delete_source: false,
+        jobs: std::num::NonZeroUsize::new(1).expect("one job"),
+        no_tui: true,
+        report: None,
+        dry_run: false,
     }
-    PathBuf::from(text)
 }
 
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ArchiveStatus;
+    use crate::tui::theme::AppTheme;
+    use std::time::Duration;
+
+    fn app() -> App {
+        let mut app = App::new(&test_config(PathBuf::from("/in")));
+        app.theme = AppTheme::color();
+        app.mode = AppMode::Dashboard;
+        app.handle_event(&RunEvent::ScanFinished {
+            candidates: vec![
+                Candidate {
+                    source: PathBuf::from("/in/a.zip"),
+                    format: Format::Zip,
+                    output: PathBuf::from("/in/a"),
+                    output_kind: OutputKind::Container,
+                    plan_error: None,
+                },
+                Candidate {
+                    source: PathBuf::from("/in/b.zip"),
+                    format: Format::Zip,
+                    output: PathBuf::from("/in/b"),
+                    output_kind: OutputKind::Container,
+                    plan_error: None,
+                },
+            ],
+        });
+        app
+    }
+
+    #[test]
+    fn starts_on_the_setup_screen() {
+        let app = App::new(&test_config(PathBuf::from("/in")));
+        assert_eq!(app.mode, AppMode::Setup);
+        assert!(app.rows.is_empty());
+    }
+
+    #[test]
+    fn attaching_results_updates_rows_and_issues() {
+        let mut app = app();
+        app.handle_event(&RunEvent::ArchiveFinished(Box::new(ArchiveResult {
+            index: 1,
+            total: 2,
+            source: PathBuf::from("/in/a.zip"),
+            output: PathBuf::from("/in/a"),
+            output_kind: OutputKind::Container,
+            format: Format::Zip,
+            status: ArchiveStatus::Partial,
+            verification_tier: VerificationTier::PerEntry,
+            verification_complete: true,
+            stats: crate::extract::SinkStats {
+                entries_ok: 1,
+                entries_resumed: 0,
+                entries_skipped: 1,
+            },
+            skipped: vec![crate::model::SkippedEntry::new(
+                "bad.jpg",
+                crate::model::SkipReason::Crc,
+                "CRC32 mismatch",
+            )],
+            warnings: Vec::new(),
+            error: None,
+            source_deleted: false,
+            delete_error: None,
+            started_at: time::OffsetDateTime::now_utc(),
+            duration: Duration::from_millis(25),
+        })));
+        assert_eq!(app.rows[0].status, UiStatus::Partial);
+        assert_eq!(app.rows[0].skipped, 1);
+        assert_eq!(app.issues.len(), 1);
+        assert_eq!(app.issues[0].level, IssueLevel::Warning);
+    }
+
+    #[test]
+    fn summary_sets_counts_and_finishes() {
+        let mut app = app();
+        app.handle_event(&RunEvent::RunFinished(Box::new(RunSummary {
+            total_candidates: 2,
+            started: 2,
+            clean: 1,
+            partial: 1,
+            failed: 0,
+            ..RunSummary::default()
+        })));
+        assert!(app.finished);
+        assert_eq!(app.status_counts(), (1, 1, 0));
+    }
+
+    #[test]
+    fn reopening_setup_keeps_the_summary() {
+        let mut app = app();
+        app.handle_event(&RunEvent::NoArchives);
+        app.open_setup();
+        assert_eq!(app.mode, AppMode::Setup);
+        assert!(app.finished);
+        app.return_to_dashboard();
+        assert_eq!(app.mode, AppMode::Dashboard);
+    }
 }

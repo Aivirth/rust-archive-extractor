@@ -1,24 +1,35 @@
 pub mod app;
+pub mod file_picker;
+pub mod layout;
+pub mod setup;
+pub mod setup_ui;
+pub mod theme;
 pub mod ui;
 
+use std::io;
 use std::io::IsTerminal;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use crossbeam_channel::{Receiver, Sender, unbounded};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui_interact::utils::{MouseCaptureState, set_mouse_capture};
 
 use crate::RunOutcome;
-use crate::cli::Config;
+use crate::cli::{self, Config};
 use crate::engine::{self, RunObserver};
 use crate::events::{RunEvent, RunSummary};
 use crate::extract::RunControl;
-use app::App;
+use crate::scan::{self, ScanOutcome};
+use crate::tui::app::{App, AppMode};
+use crate::tui::file_picker::{FilePicker, PickerAction};
+use crate::tui::setup::{ScanMessage, ScanRequest, SetupAction, SetupField, StartDecision};
 
-/// Whether the terminal can host the interactive dashboard.
+/// Whether the terminal can host the interactive TUI.
 pub fn available() -> bool {
     let term_ok = std::env::var("TERM")
         .map(|term| term != "dumb")
@@ -46,7 +57,7 @@ impl RunObserver for ChannelObserver {
     }
 }
 
-/// One engine run and its channel, owned by the TUI event loop.
+/// One extraction run and its channel, owned by the TUI event loop.
 struct Session {
     receiver: Receiver<RunEvent>,
     handle: Option<JoinHandle<Result<RunOutcome>>>,
@@ -54,14 +65,14 @@ struct Session {
 }
 
 impl Session {
-    fn start(config: &Config) -> Self {
+    fn start(config: &Config, scanned: ScanOutcome) -> Self {
         let control = Arc::new(RunControl::new());
         let (sender, receiver) = unbounded::<RunEvent>();
         let engine_config = config.clone();
         let engine_control = Arc::clone(&control);
         let handle = std::thread::spawn(move || {
             let mut observer = ChannelObserver { sender };
-            engine::run_with_observer(&engine_config, engine_control, &mut observer)
+            engine::extract_scanned(&engine_config, engine_control, &mut observer, scanned)
         });
         Self {
             receiver,
@@ -91,55 +102,136 @@ impl Session {
     }
 }
 
-fn new_app(config: &Config) -> App {
-    let mut app = App::new(config.input.clone());
-    app.jobs = config.jobs.get();
-    app
+/// One background scan feeding the Setup screen preview.
+struct ScanSession {
+    receiver: Receiver<ScanMessage>,
+    generation: u64,
+}
+
+impl ScanSession {
+    fn start(request: ScanRequest) -> Self {
+        let (sender, receiver) = unbounded();
+        let generation = request.generation;
+        std::thread::spawn(move || {
+            let result = cli::resolve_input(&request.input_text)
+                .map(|input| {
+                    let outcome = scan::scan(&input, request.recursive);
+                    (input, outcome)
+                })
+                .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(ScanMessage {
+                generation: request.generation,
+                input_text: request.input_text,
+                recursive: request.recursive,
+                result,
+            });
+        });
+        Self {
+            receiver,
+            generation,
+        }
+    }
+
+    fn try_recv(&self) -> Result<ScanMessage, TryRecvError> {
+        self.receiver.try_recv()
+    }
+}
+
+/// Owns mouse capture and turns it off on every exit path, including panics.
+struct MouseCapture {
+    state: MouseCaptureState,
+}
+
+impl MouseCapture {
+    fn new() -> Self {
+        Self {
+            state: MouseCaptureState::disabled(),
+        }
+    }
+
+    fn set(&mut self, enabled: bool) {
+        if !io::stdin().is_terminal() {
+            self.state.set_enabled(enabled);
+            return;
+        }
+        let _ = set_mouse_capture(&mut io::stdout(), &mut self.state, enabled);
+    }
+}
+
+impl Drop for MouseCapture {
+    fn drop(&mut self) {
+        self.set(false);
+    }
 }
 
 pub fn run(config: &Config) -> Result<RunOutcome> {
     let mut terminal =
         ratatui::try_init().map_err(|error| anyhow!("cannot initialize terminal: {error}"))?;
 
-    let mut run_config = config.clone();
-    let mut session = Session::start(&run_config);
-    let mut app = new_app(&run_config);
+    let mut mouse = MouseCapture::new();
+    mouse.set(true);
 
-    let mut outcome: Option<RunOutcome> = None;
-    let mut engine_error: Option<String> = None;
+    let mut app = App::new(config);
+    app.setup.sync();
+    let mut session: Option<Session> = None;
+    let mut scan_session: Option<ScanSession> = None;
+    let mut last_outcome: Option<RunOutcome> = None;
+    let mut error: Option<String> = None;
+    let mut tick: u64 = 0;
 
     loop {
-        session.drain(&mut app);
+        app.setup.tick = tick;
+        tick = tick.wrapping_add(1);
+        app.setup.sync();
 
-        if session.finished() {
-            let joined = session.join();
-            // Pick up events sent between the drain above and the join.
-            session.drain(&mut app);
-            app.finished = true;
-            match joined {
-                Ok(value) => outcome = Some(value),
-                Err(error) => engine_error = Some(format!("{error:#}")),
+        if scan_session
+            .as_ref()
+            .is_some_and(|scan| scan.generation != app.setup.generation())
+        {
+            scan_session = None;
+        }
+        let scan_poll = scan_session.as_ref().map(ScanSession::try_recv);
+        match scan_poll {
+            Some(Ok(message)) => {
+                scan_session = None;
+                let decision = app.setup.apply_scan(message);
+                handle_start_decision(
+                    &mut app,
+                    &mut session,
+                    &mut scan_session,
+                    &mut mouse,
+                    decision,
+                );
             }
+            Some(Err(TryRecvError::Disconnected)) => {
+                scan_session = None;
+                app.setup.scan_failed("scan worker stopped unexpectedly");
+            }
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
 
-            if engine_error.is_none()
-                && app.fatal.is_none()
-                && let Some(root) = app.pending_root.take()
-            {
-                run_config.input = root;
-                session = Session::start(&run_config);
-                app = new_app(&run_config);
-                outcome = None;
-                continue;
+        if let Some(current) = session.as_ref() {
+            current.drain(&mut app);
+        }
+        if session.as_ref().is_some_and(|current| current.finished()) {
+            let mut current = session.take().expect("session checked");
+            let joined = current.join();
+            current.drain(&mut app);
+            app.setup.waiting_for_stop = false;
+            app.stopping = false;
+            match joined {
+                Ok(outcome) => last_outcome = Some(outcome),
+                Err(join_error) => error = Some(format!("{join_error:#}")),
             }
         }
 
-        if engine_error.is_some() || app.fatal.is_some() {
+        if error.is_some() || app.fatal.is_some() {
             break;
         }
 
-        if let Err(error) = terminal.draw(|frame| ui::draw(frame, &app)) {
-            engine_error = Some(format!("cannot draw the terminal: {error}"));
-            session.control.stop();
+        if let Err(draw_error) = terminal.draw(|frame| ui::draw(frame, &mut app)) {
+            error = Some(format!("cannot draw the terminal: {draw_error}"));
+            stop_session(&session);
             break;
         }
 
@@ -150,50 +242,137 @@ pub fn run(config: &Config) -> Result<RunOutcome> {
         match event::poll(Duration::from_millis(100)) {
             Ok(true) => match event::read() {
                 Ok(Event::Key(key)) => {
-                    if let Some(root) = handle_key(&mut app, &session.control, key) {
-                        match request_root(&mut app, &session.control, root) {
-                            RootRequest::StartNow(root) => {
-                                run_config.input = root;
-                                session = Session::start(&run_config);
-                                app = new_app(&run_config);
-                                outcome = None;
-                            }
-                            RootRequest::WaitForStop => {}
-                        }
-                    }
+                    handle_key(&mut app, &mut session, &mut scan_session, &mut mouse, key);
+                }
+                Ok(Event::Mouse(mouse_event)) => {
+                    handle_mouse(
+                        &mut app,
+                        &mut session,
+                        &mut scan_session,
+                        &mut mouse,
+                        mouse_event,
+                    );
                 }
                 Ok(_) => {}
-                Err(error) => {
-                    engine_error = Some(format!("cannot read terminal events: {error}"));
-                    session.control.stop();
+                Err(read_error) => {
+                    error = Some(format!("cannot read terminal events: {read_error}"));
+                    stop_session(&session);
                     break;
                 }
             },
             Ok(false) => {}
-            Err(error) => {
-                engine_error = Some(format!("cannot read terminal events: {error}"));
-                session.control.stop();
+            Err(poll_error) => {
+                error = Some(format!("cannot read terminal events: {poll_error}"));
+                stop_session(&session);
                 break;
             }
         }
     }
 
+    stop_session(&session);
+    if let Some(mut current) = session.take() {
+        match current.join() {
+            Ok(outcome) => last_outcome = Some(outcome),
+            Err(join_error) => {
+                if error.is_none() {
+                    error = Some(format!("{join_error:#}"));
+                }
+            }
+        }
+        current.drain(&mut app);
+    }
+
+    drop(mouse);
     ratatui::restore();
 
-    if let Some(error) = engine_error {
+    if let Some(error) = error {
         return Err(anyhow!(error));
     }
     if let Some(fatal) = app.fatal {
         return Err(anyhow!(fatal));
     }
-    Ok(outcome.unwrap_or(RunOutcome::Issues))
+    Ok(last_outcome.unwrap_or(RunOutcome::Clean))
 }
 
-/// Handle one key. Returns a new root folder when the change-root prompt was
-/// submitted successfully.
-fn handle_key(app: &mut App, control: &RunControl, key: KeyEvent) -> Option<PathBuf> {
-    if app.root_prompt.is_some() {
-        return handle_root_prompt(app, key);
+fn handle_start_decision(
+    app: &mut App,
+    session: &mut Option<Session>,
+    scan_session: &mut Option<ScanSession>,
+    mouse: &mut MouseCapture,
+    decision: StartDecision,
+) {
+    match decision {
+        StartDecision::Start(config, scanned) => {
+            if session.is_some() {
+                return;
+            }
+            app.begin_dashboard(&config);
+            *session = Some(Session::start(&config, scanned));
+            mouse.set(false);
+        }
+        StartDecision::Scan(request) => {
+            *scan_session = Some(ScanSession::start(request));
+        }
+        StartDecision::Wait | StartDecision::None => {}
+    }
+}
+
+fn dispatch_setup(
+    action: SetupAction,
+    app: &mut App,
+    session: &mut Option<Session>,
+    scan_session: &mut Option<ScanSession>,
+    mouse: &mut MouseCapture,
+) {
+    match action {
+        SetupAction::None => {}
+        SetupAction::Scan => {
+            if session.is_some() || !app.setup.can_scan() {
+                return;
+            }
+            if let Some(request) = app.setup.begin_scan() {
+                *scan_session = Some(ScanSession::start(request));
+            }
+        }
+        SetupAction::Start => {
+            if session.is_some() {
+                return;
+            }
+            let decision = app.setup.begin_start();
+            handle_start_decision(app, session, scan_session, mouse, decision);
+        }
+        SetupAction::Quit => app.quit = true,
+        SetupAction::OpenPicker => {
+            let start = app.setup.picker_start_dir();
+            app.picker = Some(FilePicker::open(&start));
+        }
+        SetupAction::Back => {
+            app.picker = None;
+            if app.setup.cancel_scan() {
+                return;
+            }
+            if session.is_some() || app.summary.is_some() {
+                app.return_to_dashboard();
+                mouse.set(false);
+            } else {
+                app.quit = true;
+            }
+        }
+    }
+}
+
+fn handle_key(
+    app: &mut App,
+    session: &mut Option<Session>,
+    scan_session: &mut Option<ScanSession>,
+    mouse: &mut MouseCapture,
+    key: KeyEvent,
+) {
+    if app.mode == AppMode::Setup
+        && (is_ctrl(key, KeyCode::Char('q')) || is_ctrl(key, KeyCode::Char('c')))
+    {
+        app.quit = true;
+        return;
     }
 
     if app.help {
@@ -203,39 +382,82 @@ fn handle_key(app: &mut App, control: &RunControl, key: KeyEvent) -> Option<Path
         ) {
             app.help = false;
         }
-        return None;
+        return;
     }
 
+    if app.mode == AppMode::Setup {
+        if app.picker.is_some() {
+            let action = app.picker.as_mut().expect("picker checked").handle_key(key);
+            match action {
+                Some(PickerAction::Confirm) => {
+                    let dir = app
+                        .picker
+                        .as_ref()
+                        .expect("picker checked")
+                        .current_dir()
+                        .to_path_buf();
+                    app.setup.apply_picker(dir);
+                    app.picker = None;
+                }
+                Some(PickerAction::Cancel) => app.picker = None,
+                None => {}
+            }
+            return;
+        }
+        if key.code == KeyCode::Char('?')
+            && !app.setup.is_typing()
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            app.help = true;
+            return;
+        }
+        let action = app.setup.handle_key(key);
+        dispatch_setup(action, app, session, scan_session, mouse);
+        return;
+    }
+
+    handle_dashboard_key(app, session, mouse, key);
+}
+
+fn handle_dashboard_key(
+    app: &mut App,
+    session: &mut Option<Session>,
+    mouse: &mut MouseCapture,
+    key: KeyEvent,
+) {
     if app.finished {
         if is_ctrl_c(key) || matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
             app.quit = true;
         } else if key.code == KeyCode::Char('r') {
-            app.open_root_prompt();
+            app.open_setup();
+            mouse.set(true);
+        } else if key.code == KeyCode::Char('?') {
+            app.help = true;
         }
-        return None;
+        return;
     }
 
     if is_ctrl_c(key) {
-        control.stop();
+        stop_session(session);
         app.stopping = true;
-        return None;
+        return;
     }
 
     match key.code {
         KeyCode::Char('q') | KeyCode::Esc => {
-            control.stop();
+            stop_session(session);
             app.stopping = true;
         }
-        KeyCode::Char('p') => {
-            if control.is_paused() {
-                control.resume();
-                app.paused = false;
-            } else {
-                control.pause();
-                app.paused = true;
-            }
+        KeyCode::Char('p') => toggle_pause(app, session),
+        KeyCode::Char('r') => {
+            stop_session(session);
+            app.stopping = true;
+            app.setup.waiting_for_stop = true;
+            app.open_setup();
+            mouse.set(true);
         }
-        KeyCode::Char('r') => app.open_root_prompt(),
         KeyCode::Up | KeyCode::Char('k') => app.select_previous(),
         KeyCode::Down | KeyCode::Char('j') => app.select_next(),
         KeyCode::PageUp => app.select_previous_page(),
@@ -245,261 +467,237 @@ fn handle_key(app: &mut App, control: &RunControl, key: KeyEvent) -> Option<Path
         KeyCode::Char('?') => app.help = true,
         _ => {}
     }
-    None
 }
 
-fn handle_root_prompt(app: &mut App, key: KeyEvent) -> Option<PathBuf> {
-    if is_ctrl_c(key) || key.code == KeyCode::Esc {
-        app.close_root_prompt();
-        return None;
+fn handle_mouse(
+    app: &mut App,
+    session: &mut Option<Session>,
+    scan_session: &mut Option<ScanSession>,
+    mouse: &mut MouseCapture,
+    event: MouseEvent,
+) {
+    if app.help || app.mode != AppMode::Setup {
+        return;
+    }
+    if event.kind != MouseEventKind::Down(MouseButton::Left) {
+        return;
     }
 
-    match key.code {
-        KeyCode::Enter => app.submit_root_prompt(),
-        KeyCode::Backspace | KeyCode::Delete => {
-            app.root_prompt_backspace();
-            None
+    if app.picker.is_some() {
+        let action = app
+            .picker
+            .as_ref()
+            .and_then(|picker| picker.clicks.handle_click(event.column, event.row).copied());
+        match action {
+            Some(PickerAction::Confirm) => {
+                let dir = app
+                    .picker
+                    .as_ref()
+                    .expect("picker checked")
+                    .current_dir()
+                    .to_path_buf();
+                app.setup.apply_picker(dir);
+                app.picker = None;
+            }
+            Some(PickerAction::Cancel) => app.picker = None,
+            None => {}
         }
-        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            app.root_prompt_clear();
-            None
-        }
-        KeyCode::Char(character)
-            if !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-        {
-            app.root_prompt_push(character);
-            None
-        }
-        _ => None,
+        return;
     }
+
+    let Some(field) = app
+        .setup
+        .clicks
+        .handle_click(event.column, event.row)
+        .copied()
+    else {
+        return;
+    };
+    app.setup.focus.set(field);
+    let action = match field {
+        SetupField::InputFolder | SetupField::Jobs | SetupField::Report => SetupAction::None,
+        SetupField::Browse => SetupAction::OpenPicker,
+        SetupField::Recursive => {
+            app.setup.recursive.toggle();
+            SetupAction::None
+        }
+        SetupField::Overwrite => {
+            app.setup.overwrite.toggle();
+            SetupAction::None
+        }
+        SetupField::DeleteSource => {
+            app.setup.delete_source.toggle();
+            SetupAction::None
+        }
+        SetupField::Scan => SetupAction::Scan,
+        SetupField::Start => SetupAction::Start,
+        SetupField::Quit => SetupAction::Quit,
+    };
+    app.setup.sync();
+    dispatch_setup(action, app, session, scan_session, mouse);
+}
+
+fn stop_session(session: &Option<Session>) {
+    if let Some(current) = session {
+        current.control.stop();
+    }
+}
+
+fn toggle_pause(app: &mut App, session: &mut Option<Session>) {
+    let Some(current) = session else {
+        return;
+    };
+    if current.control.is_paused() {
+        current.control.resume();
+        app.paused = false;
+    } else {
+        current.control.pause();
+        app.paused = true;
+    }
+}
+
+fn is_ctrl(key: KeyEvent, code: KeyCode) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL) && key.code == code
 }
 
 fn is_ctrl_c(key: KeyEvent) -> bool {
-    key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c')
-}
-
-enum RootRequest {
-    StartNow(PathBuf),
-    WaitForStop,
-}
-
-/// Start a new run right away, or stop the current one and remember the root
-/// until its thread has finished.
-fn request_root(app: &mut App, control: &RunControl, root: PathBuf) -> RootRequest {
-    if app.finished {
-        RootRequest::StartNow(root)
-    } else {
-        control.stop();
-        app.stopping = true;
-        app.pending_root = Some(root);
-        RootRequest::WaitForStop
-    }
+    is_ctrl(key, KeyCode::Char('c'))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::RunEvent;
-    use crate::model::{Candidate, Format, OutputKind};
+    use crate::tui::app::test_config;
+    use crate::tui::theme::AppTheme;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     use std::path::PathBuf;
-
-    fn app() -> App {
-        let mut app = App::new(PathBuf::from("/in"));
-        app.handle_event(&RunEvent::ScanFinished {
-            candidates: vec![
-                Candidate {
-                    source: PathBuf::from("/in/a.zip"),
-                    format: Format::Zip,
-                    output: PathBuf::from("/in/a"),
-                    output_kind: OutputKind::Container,
-                    plan_error: None,
-                },
-                Candidate {
-                    source: PathBuf::from("/in/b.zip"),
-                    format: Format::Zip,
-                    output: PathBuf::from("/in/b"),
-                    output_kind: OutputKind::Container,
-                    plan_error: None,
-                },
-            ],
-        });
-        app
-    }
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
-    fn type_text(app: &mut App, control: &RunControl, text: &str) {
-        for character in text.chars() {
-            let _ = handle_key(app, control, key(KeyCode::Char(character)));
-        }
+    fn app() -> App {
+        let config = test_config(PathBuf::from("/in"));
+        let mut app = App::new(&config);
+        app.theme = AppTheme::color();
+        app
     }
 
     #[test]
-    fn p_toggles_pause() {
-        let control = RunControl::new();
+    fn mouse_click_toggles_a_checkbox() {
         let mut app = app();
-        let _ = handle_key(&mut app, &control, key(KeyCode::Char('p')));
-        assert!(control.is_paused());
-        assert!(app.paused);
-        let _ = handle_key(&mut app, &control, key(KeyCode::Char('p')));
-        assert!(!control.is_paused());
-        assert!(!app.paused);
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        let region = app
+            .setup
+            .clicks
+            .regions()
+            .iter()
+            .find(|region| region.data == SetupField::Recursive)
+            .expect("recursive region")
+            .area;
+        let mut session = None;
+        let mut scan_session = None;
+        let mut mouse = MouseCapture::new();
+        handle_mouse(
+            &mut app,
+            &mut session,
+            &mut scan_session,
+            &mut mouse,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: region.x,
+                row: region.y,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(app.setup.recursive.checked);
     }
 
     #[test]
-    fn arrows_and_jk_move_selection() {
-        let control = RunControl::new();
+    fn escape_returns_to_the_summary_when_one_exists() {
         let mut app = app();
-        let _ = handle_key(&mut app, &control, key(KeyCode::Down));
-        assert_eq!(app.selected, 1);
-        let _ = handle_key(&mut app, &control, key(KeyCode::Char('j')));
-        assert_eq!(app.selected, 1);
-        let _ = handle_key(&mut app, &control, key(KeyCode::Up));
-        assert_eq!(app.selected, 0);
-        let _ = handle_key(&mut app, &control, key(KeyCode::End));
-        assert_eq!(app.selected, 1);
-        let _ = handle_key(&mut app, &control, key(KeyCode::Home));
-        assert_eq!(app.selected, 0);
-    }
-
-    #[test]
-    fn q_stops_then_quits_on_summary() {
-        let control = RunControl::new();
-        let mut app = app();
-        let _ = handle_key(&mut app, &control, key(KeyCode::Char('q')));
-        assert!(control.is_stopped());
-        assert!(app.stopping);
-        assert!(!app.quit);
-
+        app.begin_dashboard(&test_config(PathBuf::from("/in")));
         app.finished = true;
-        let _ = handle_key(&mut app, &control, key(KeyCode::Char('q')));
+        app.summary = Some(RunSummary::default());
+        app.open_setup();
+        let mut session = None;
+        let mut scan_session = None;
+        let mut mouse = MouseCapture::new();
+        handle_key(
+            &mut app,
+            &mut session,
+            &mut scan_session,
+            &mut mouse,
+            key(KeyCode::Esc),
+        );
+        assert_eq!(app.mode, AppMode::Dashboard);
+        assert!(app.finished);
+    }
+
+    #[test]
+    fn escape_cancels_a_pending_scan_instead_of_quitting() {
+        let mut app = app();
+        assert!(app.setup.begin_scan().is_some());
+        let mut session = None;
+        let mut scan_session = None;
+        let mut mouse = MouseCapture::new();
+        handle_key(
+            &mut app,
+            &mut session,
+            &mut scan_session,
+            &mut mouse,
+            key(KeyCode::Esc),
+        );
+        assert_eq!(app.mode, AppMode::Setup);
+        assert!(!app.setup.scanning);
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn r_from_a_running_dashboard_opens_setup_without_starting() {
+        let mut app = app();
+        app.begin_dashboard(&test_config(PathBuf::from("/in")));
+        let mut session = None;
+        let mut mouse = MouseCapture::new();
+        handle_dashboard_key(&mut app, &mut session, &mut mouse, key(KeyCode::Char('r')));
+        assert_eq!(app.mode, AppMode::Setup);
+        assert!(app.stopping);
+        assert!(app.setup.waiting_for_stop);
+    }
+
+    #[test]
+    fn ctrl_q_quits_even_with_help_open() {
+        let mut app = app();
+        app.help = true;
+        let mut session = None;
+        let mut scan_session = None;
+        let mut mouse = MouseCapture::new();
+        handle_key(
+            &mut app,
+            &mut session,
+            &mut scan_session,
+            &mut mouse,
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
+        );
         assert!(app.quit);
     }
 
     #[test]
-    fn question_mark_toggles_help() {
-        let control = RunControl::new();
+    fn quitting_setup_exits_without_starting() {
         let mut app = app();
-        let _ = handle_key(&mut app, &control, key(KeyCode::Char('?')));
-        assert!(app.help);
-        let _ = handle_key(&mut app, &control, key(KeyCode::Esc));
-        assert!(!app.help);
-    }
-
-    #[test]
-    fn r_opens_root_prompt_and_esc_cancels() {
-        let control = RunControl::new();
-        let mut app = app();
-        assert!(handle_key(&mut app, &control, key(KeyCode::Char('r'))).is_none());
-        assert!(app.root_prompt.is_some());
-        assert!(handle_key(&mut app, &control, key(KeyCode::Esc)).is_none());
-        assert!(app.root_prompt.is_none());
-    }
-
-    #[test]
-    fn prompt_captures_q_instead_of_stopping() {
-        let control = RunControl::new();
-        let mut app = app();
-        let _ = handle_key(&mut app, &control, key(KeyCode::Char('r')));
-        type_text(&mut app, &control, "q");
-        assert_eq!(
-            app.root_prompt.as_ref().map(|prompt| prompt.text.as_str()),
-            Some("q")
+        let mut session = None;
+        let mut scan_session = None;
+        let mut mouse = MouseCapture::new();
+        handle_key(
+            &mut app,
+            &mut session,
+            &mut scan_session,
+            &mut mouse,
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
         );
-        assert!(!control.is_stopped());
-        assert!(!app.quit);
-    }
-
-    #[test]
-    fn submitting_a_folder_returns_the_canonical_root() {
-        let control = RunControl::new();
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = app();
-        let _ = handle_key(&mut app, &control, key(KeyCode::Char('r')));
-        type_text(&mut app, &control, &dir.path().to_string_lossy());
-
-        let root = handle_key(&mut app, &control, key(KeyCode::Enter)).expect("resolved root");
-        assert_eq!(root, dir.path().canonicalize().unwrap());
-        assert!(app.root_prompt.is_none());
-    }
-
-    #[test]
-    fn submitting_a_missing_folder_keeps_the_prompt_open() {
-        let control = RunControl::new();
-        let mut app = app();
-        let _ = handle_key(&mut app, &control, key(KeyCode::Char('r')));
-        type_text(&mut app, &control, "/definitely/not/a/folder");
-
-        assert!(handle_key(&mut app, &control, key(KeyCode::Enter)).is_none());
-        let prompt = app.root_prompt.as_ref().expect("prompt stays open");
-        assert!(
-            prompt
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains("cannot access input folder")),
-            "{prompt:?}"
-        );
-    }
-
-    #[test]
-    fn root_prompt_backspace_and_ctrl_u_edit_the_text() {
-        let control = RunControl::new();
-        let mut app = app();
-        let _ = handle_key(&mut app, &control, key(KeyCode::Char('r')));
-        type_text(&mut app, &control, "ab");
-        let _ = handle_key(&mut app, &control, key(KeyCode::Backspace));
-        assert_eq!(
-            app.root_prompt.as_ref().map(|prompt| prompt.text.as_str()),
-            Some("a")
-        );
-
-        let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
-        let _ = handle_key(&mut app, &control, ctrl_u);
-        assert_eq!(
-            app.root_prompt.as_ref().map(|prompt| prompt.text.as_str()),
-            Some("")
-        );
-    }
-
-    #[test]
-    fn r_opens_root_prompt_from_the_summary() {
-        let control = RunControl::new();
-        let mut app = app();
-        app.finished = true;
-        let _ = handle_key(&mut app, &control, key(KeyCode::Char('r')));
-        assert!(app.root_prompt.is_some());
-        assert!(!app.quit);
-    }
-
-    #[test]
-    fn changing_root_after_finish_starts_immediately() {
-        let control = RunControl::new();
-        let mut app = app();
-        app.finished = true;
-        let root = PathBuf::from("/other");
-        match request_root(&mut app, &control, root.clone()) {
-            RootRequest::StartNow(returned) => assert_eq!(returned, root),
-            RootRequest::WaitForStop => panic!("finished runs switch immediately"),
-        }
-        assert!(!control.is_stopped());
-        assert!(app.pending_root.is_none());
-    }
-
-    #[test]
-    fn changing_root_mid_run_stops_and_queues_it() {
-        let control = RunControl::new();
-        let mut app = app();
-        let root = PathBuf::from("/other");
-        assert!(matches!(
-            request_root(&mut app, &control, root.clone()),
-            RootRequest::WaitForStop
-        ));
-        assert!(control.is_stopped());
-        assert!(app.stopping);
-        assert_eq!(app.pending_root, Some(root));
+        assert!(app.quit);
     }
 }
