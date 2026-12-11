@@ -1,37 +1,14 @@
 # Third-party notices
 
-`archive-extractor` is not yet published under a project license; that decision
-is left to the project owner.
+`archive-extractor` is licensed under the MIT License (see [LICENSE](LICENSE)).
 
-## ratatui-interact
+This file covers third-party components that need special attribution beyond
+the standard Rust crate license texts. The complete license texts for all Rust
+crate dependencies are in
+[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md), generated from `Cargo.lock`
+with `cargo-about`.
 
-The TUI uses [`ratatui-interact`](https://github.com/Brainwires/ratatui-interact)
-for interactive widgets, focus management, and mouse hit-testing. It is
-distributed under the MIT license. The license text follows.
-
-```text
-MIT License
-
-Copyright (c) 2025 Brainwires Team
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-```
+Both files must be distributed with the software.
 
 ## UnRAR
 

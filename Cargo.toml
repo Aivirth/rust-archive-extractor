@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.93"
 publish = false
 description = "Bulk archive extraction that skips corrupt entries and resumes safely"
+license = "MIT"
 
 [dependencies]
 anyhow = "1.0.105"

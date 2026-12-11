@@ -335,8 +335,23 @@ UTC.
 - RAR recovery is best effort, determined by what the UnRAR library can
   continue past. A bad entry may end that archive.
 
+## License
+
+`archive-extractor` is released under the MIT License. See [LICENSE](LICENSE),
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and
+[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+
 ## Third-party notices
 
 RAR support embeds the UnRAR C++ source through the `unrar` crate. The TUI
-uses `ratatui-interact`. Both licenses and the attribution for the RAR test
-fixtures are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+uses `ratatui-interact`. Their licenses, the attribution for the RAR test
+fixtures, and the complete Rust dependency license texts are in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and
+[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+
+After changing dependencies, regenerate the dependency notices with:
+
+```sh
+cargo install cargo-about --features cli   # once
+cargo about generate --fail --locked about.hbs -o THIRD_PARTY_LICENSES.md
+```
