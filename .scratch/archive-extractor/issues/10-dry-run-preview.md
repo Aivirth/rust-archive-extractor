@@ -1,6 +1,6 @@
 # 10 — Dry-run preview
 
-Status: ready-for-agent
+Status: done
 Depends on: 02
 
 ## Goal

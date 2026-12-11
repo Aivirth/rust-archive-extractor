@@ -1,6 +1,6 @@
 # 03 — Safe entry sink: paths, temp commit, resume, metadata
 
-Status: ready-for-agent
+Status: done
 Depends on: 02
 
 ## Goal

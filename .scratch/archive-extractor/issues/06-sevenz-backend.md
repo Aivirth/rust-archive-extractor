@@ -1,6 +1,6 @@
 # 06 — 7z backend
 
-Status: ready-for-agent
+Status: done
 Depends on: 03
 
 ## Goal

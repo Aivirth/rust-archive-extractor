@@ -1,6 +1,6 @@
 # 04 — Zip backend
 
-Status: ready-for-agent
+Status: done
 Depends on: 03
 
 ## Goal

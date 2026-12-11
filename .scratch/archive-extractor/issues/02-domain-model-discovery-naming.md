@@ -1,6 +1,6 @@
 # 02 — Domain model, discovery, and output naming
 
-Status: ready-for-agent
+Status: done
 Depends on: 01
 
 ## Goal
@@ -37,7 +37,7 @@ Turn the CLI input into a deterministic list of candidates with a concrete outpu
 
 ## Acceptance criteria
 
-- [ ] A folder with `photos.zip`, `photos.7z`, `notes.txt.gz`, `archive.tar.gz`, and `image.docx` yields the candidates and output plans described in spec §7, including `photos.zip/` and `photos.7z/` disambiguation.
+- [ ] A folder with `photos.zip`, `photos.7z`, `notes.txt.gz`, `archive.tar.gz`, and `image.docx` yields the candidates and output plans described in spec §7, including `photos.zip.extracted/` and `photos.7z.extracted/` disambiguation.
 - [ ] `--recursive` finds nested archives; without it, only the top level is scanned.
 - [ ] A symlinked file is ignored; a symlinked directory is not followed.
 - [ ] An extensionless file with zip magic is a candidate and gets `<name>.extracted/`.

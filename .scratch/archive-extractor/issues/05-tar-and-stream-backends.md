@@ -1,6 +1,6 @@
 # 05 — Tar and stream backends
 
-Status: ready-for-agent
+Status: done
 Depends on: 03
 
 ## Goal

@@ -1,6 +1,6 @@
 # 08 — Extraction engine, concurrency, and headless mode
 
-Status: ready-for-agent
+Status: done
 Depends on: 02, 03, 04
 
 ## Goal

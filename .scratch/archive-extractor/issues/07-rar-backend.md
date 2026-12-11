@@ -1,6 +1,6 @@
 # 07 — RAR backend
 
-Status: ready-for-agent
+Status: done
 Depends on: 03
 
 ## Goal

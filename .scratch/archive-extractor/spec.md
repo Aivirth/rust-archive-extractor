@@ -110,7 +110,7 @@ Exotic containers, multipart archives, nested archives, and password decryption 
   - it has no extension and its contents sniff as a supported archive.
 - A non-archive extension is ignored even if the contents are a zip (so `.docx`, `.jar`, `.epub` are not extracted).
 - Hidden files and hidden directories are included.
-- Unreadable files and directories are reported as warnings and skipped; they do not abort the scan.
+- Unreadable files and directories are reported as warnings and skipped; they do not abort the scan. A file with a known archive suffix is retained as a candidate with `cannot read archive` so the run and dry-run report a failed archive rather than silently dropping it.
 - The candidate list is built entirely before extraction starts, sorted lexicographically by absolute path for deterministic output.
 - An empty candidate list prints `No archives found` and exits 0 without starting the TUI.
 
@@ -141,8 +141,9 @@ Two candidates can resolve to the same output path, for example `foo.zip` and `f
 
 - During scanning, compute each candidate's output plan.
 - If two or more candidates share an output path, or an output path equals another candidate's source path, every colliding candidate uses its full filename as the output name:
-  - container: `foo.zip/`, `foo.7z/`, `foo.tar.gz/`
+  - container: `foo.zip.extracted/`, `foo.7z.extracted/`, `foo.tar.gz.extracted/`
   - single-stream: `notes.txt.gz.extracted`, `notes.txt.bz2.extracted`
+- A container's full-filename root always equals its own source file, which cannot coexist with the directory. The append rule below therefore applies immediately, producing the names above.
 - If the disambiguated path still collides with a source path or another output, append `.extracted`; if it still collides, mark the candidate **Failed** with `output collision`.
 - Collision detection uses exact path comparison. On case-insensitive filesystems, best-effort: cases that still collide are marked **Failed**.
 
@@ -555,7 +556,6 @@ Generate fixtures in tests rather than checking in most binaries:
 | `serde_json` | 1.0.157 | default | JSONL |
 | `crossbeam-channel` | 0.5.17 | default | worker/event channels |
 | `tempfile` | 3.27.0 | default | temp files |
-| `filetime` | 0.2.30 | default | mtime |
 | `time` | 0.3.55 | `formatting`, `parsing` | RFC3339 |
 | `thiserror` | 2.0.21 | default | domain errors |
 | `anyhow` | 1.0.105 | default | binary error context |
@@ -566,6 +566,7 @@ Build requirements:
 - Rust 1.93+ (`sevenz-rust2` MSRV); the development environment has 1.100.
 - A C++14 compiler for the default `rar` feature. `g++` is available. Building without RAR is possible with `--no-default-features`.
 - No system libarchive, liblzma, libbz2, or libzstd development packages are required. `xz2` is built with `static`; `bzip2` defaults to the pure-Rust `libbz2-rs-sys`; `zstd` builds its bundled C source.
+- `std::fs::FileTimes`/`File::set_times` handles mtimes; a separate `filetime` dependency is not needed.
 - The UnRAR freeware license text must ship with the binary/docs when the `rar` feature is enabled.
 
 ## 20. Future work

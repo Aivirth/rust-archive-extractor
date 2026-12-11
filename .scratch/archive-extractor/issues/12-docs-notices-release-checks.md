@@ -1,6 +1,6 @@
 # 12 — Documentation, notices, and release checks
 
-Status: ready-for-agent
+Status: done
 Depends on: 01–11
 
 ## Goal

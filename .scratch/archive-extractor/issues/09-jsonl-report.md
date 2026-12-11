@@ -1,6 +1,6 @@
 # 09 — JSONL report
 
-Status: ready-for-agent
+Status: done
 Depends on: 08
 
 ## Goal

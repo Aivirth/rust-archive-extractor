@@ -1,6 +1,6 @@
 # 01 — Project scaffold and CLI contract
 
-Status: ready-for-agent
+Status: done
 
 ## Goal
 
