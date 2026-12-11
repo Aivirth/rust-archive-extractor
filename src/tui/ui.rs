@@ -17,6 +17,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
         .centered()
         .block(block);
         frame.render_widget(message, area);
+        if app.root_prompt.is_some() {
+            draw_root_prompt(frame, app, area);
+        }
         return;
     }
 
@@ -43,6 +46,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
         draw_help(frame, area);
     } else if app.finished {
         draw_summary(frame, app, area);
+    }
+    if app.root_prompt.is_some() {
+        draw_root_prompt(frame, app, area);
     }
 }
 
@@ -190,10 +196,15 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         ""
     };
-    let help = if app.finished {
-        "q quit"
+    let help = if let Some(root) = &app.pending_root {
+        format!(
+            "switching input folder to {} when the run ends",
+            root.display()
+        )
+    } else if app.finished {
+        "q quit · r change folder".to_string()
     } else {
-        "q stop · p pause · ↑/↓ select · ? help"
+        "q stop · p pause · r folder · ↑/↓ select · ? help".to_string()
     };
     frame.render_widget(
         Paragraph::new(format!("{state}{help}")).style(Style::new().fg(Color::DarkGray)),
@@ -207,6 +218,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         Line::from("Keys").style(Style::new().add_modifier(Modifier::BOLD)),
         Line::from("q / Esc / Ctrl-C   stop; on the summary, exit"),
         Line::from("p                  pause / resume"),
+        Line::from("r                  change input folder"),
         Line::from("↑ / ↓, j / k       select an archive"),
         Line::from("PgUp / PgDn        jump ten archives"),
         Line::from("Home / End         first / last archive"),
@@ -223,6 +235,51 @@ fn draw_help(frame: &mut Frame, area: Rect) {
     );
 }
 
+fn draw_root_prompt(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(prompt) = &app.root_prompt else {
+        return;
+    };
+    let area = centered_fixed(area, 76, 10);
+    frame.render_widget(Clear, area);
+
+    let inner_width = usize::from(area.width.saturating_sub(4));
+    let current = tail(
+        &app.input.display().to_string(),
+        inner_width.saturating_sub(9),
+    );
+    let typed = tail(&prompt.text, inner_width.saturating_sub(4));
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("current  ", Style::new().fg(Color::DarkGray)),
+            Span::raw(current),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("> ", Style::new().fg(Color::Cyan)),
+            Span::raw(typed),
+            Span::styled("▏", Style::new().fg(Color::Cyan)),
+        ]),
+    ];
+    if let Some(error) = &prompt.error {
+        lines.push(Line::from(Span::styled(
+            error.clone(),
+            Style::new().fg(Color::Red),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Enter change folder · Esc cancel",
+        Style::new().fg(Color::DarkGray),
+    )));
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(Block::bordered().title(" Change input folder "))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
 fn draw_summary(frame: &mut Frame, app: &App, area: Rect) {
     let area = centered(area, 78, 76);
     frame.render_widget(Clear, area);
@@ -231,7 +288,7 @@ fn draw_summary(frame: &mut Frame, app: &App, area: Rect) {
     if app.no_archives {
         lines.push(Line::from("No archives found"));
         lines.push(Line::from(""));
-        lines.push(Line::from("Press q to exit"));
+        lines.push(Line::from("Press r to change folder · q to exit"));
     } else {
         lines.push(
             Line::from("Run complete".to_string()).style(Style::new().add_modifier(Modifier::BOLD)),
@@ -279,7 +336,7 @@ fn draw_summary(frame: &mut Frame, app: &App, area: Rect) {
             )));
         }
         lines.push(Line::from(""));
-        lines.push(Line::from("Press q to exit"));
+        lines.push(Line::from("Press r to change folder · q to exit"));
     }
 
     frame.render_widget(
@@ -298,6 +355,29 @@ fn centered(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
         .flex(Flex::Center)
         .areas(middle);
     center
+}
+
+fn centered_fixed(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    )
+}
+
+/// Keep the end of a path visible when it is wider than the dialog.
+fn tail(text: &str, max_chars: usize) -> String {
+    let max_chars = max_chars.max(1);
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    let mut result = String::from("…");
+    result.extend(text.chars().skip(count - (max_chars - 1)));
+    result
 }
 
 fn status_style(status: UiStatus) -> Style {
@@ -459,7 +539,7 @@ mod tests {
         assert!(text.contains("Summary"), "{text}");
         assert!(text.contains("clean"), "{text}");
         assert!(text.contains("report: /in/report.jsonl"), "{text}");
-        assert!(text.contains("Press q to exit"), "{text}");
+        assert!(text.contains("Press r to change folder"), "{text}");
     }
 
     #[test]
@@ -469,6 +549,29 @@ mod tests {
         let text = render(&app, 110, 32);
         assert!(text.contains("Keys"), "{text}");
         assert!(text.contains("pause / resume"), "{text}");
+        assert!(text.contains("change input folder"), "{text}");
+    }
+
+    #[test]
+    fn renders_root_prompt_over_the_dashboard() {
+        let mut app = running_app();
+        app.open_root_prompt();
+        app.root_prompt_push('/');
+        app.root_prompt_push('t');
+        let text = render(&app, 110, 32);
+        assert!(text.contains("Change input folder"), "{text}");
+        assert!(text.contains("current"), "{text}");
+        assert!(text.contains("/t"), "{text}");
+        assert!(text.contains("Enter change folder"), "{text}");
+    }
+
+    #[test]
+    fn renders_no_archives_summary_with_root_hint() {
+        let mut app = App::new(PathBuf::from("/in"));
+        app.handle_event(&RunEvent::NoArchives);
+        let text = render(&app, 110, 32);
+        assert!(text.contains("No archives found"), "{text}");
+        assert!(text.contains("Press r to change folder"), "{text}");
     }
 
     #[test]

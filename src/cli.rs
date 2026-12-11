@@ -1,6 +1,6 @@
 use std::fs;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use clap::Parser;
@@ -10,7 +10,8 @@ use clap::Parser;
 #[derive(Debug, Parser)]
 #[command(name = "archive-extractor", version, about)]
 pub struct Cli {
-    /// Folder to scan for archives
+    /// Folder to scan for archives (default: current folder)
+    #[arg(default_value = ".", hide_default_value = true)]
     pub input: PathBuf,
 
     /// Scan subdirectories (default: top level only)
@@ -45,15 +46,7 @@ pub struct Cli {
 impl Cli {
     /// Validate the arguments that need filesystem access and resolve defaults.
     pub fn into_config(self) -> anyhow::Result<Config> {
-        let metadata = fs::metadata(&self.input)
-            .with_context(|| format!("cannot access input folder {}", self.input.display()))?;
-        if !metadata.is_dir() {
-            bail!("input is not a directory: {}", self.input.display());
-        }
-        let input = self
-            .input
-            .canonicalize()
-            .with_context(|| format!("cannot resolve input folder {}", self.input.display()))?;
+        let input = resolve_folder(&self.input)?;
         let jobs = self.jobs.unwrap_or_else(default_jobs);
         Ok(Config {
             input,
@@ -66,6 +59,20 @@ impl Cli {
             dry_run: self.dry_run,
         })
     }
+}
+
+/// Validate an input folder and return its absolute, canonical path.
+///
+/// Shared by startup validation and the TUI's change-root prompt.
+pub fn resolve_folder(input: &Path) -> anyhow::Result<PathBuf> {
+    let metadata = fs::metadata(input)
+        .with_context(|| format!("cannot access input folder {}", input.display()))?;
+    if !metadata.is_dir() {
+        bail!("input is not a directory: {}", input.display());
+    }
+    input
+        .canonicalize()
+        .with_context(|| format!("cannot resolve input folder {}", input.display()))
 }
 
 /// Resolved options for one run.
@@ -102,6 +109,12 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("archive-extractor").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn input_defaults_to_current_folder() {
+        let cli = parse(&[]).expect("valid");
+        assert_eq!(cli.input, PathBuf::from("."));
     }
 
     #[test]

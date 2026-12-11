@@ -77,5 +77,5 @@ Re-running the same command over the same **Input folder** so that already-extra
 _Avoid_: Retry, restart
 
 **Run**:
-One invocation of the tool over one **Input folder**.
+One scan-and-extract pass over one **Input folder**. A single TUI invocation can contain several runs when the **Input folder** is changed.
 _Avoid_: Session, job, batch

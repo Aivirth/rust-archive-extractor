@@ -30,3 +30,7 @@ zstd = "0.14.5"
 [features]
 default = ["rar"]
 rar = ["dep:unrar"]
+
+# Keep dependency debuginfo out of target/; the application itself keeps it.
+[profile.dev.package."*"]
+debug = false

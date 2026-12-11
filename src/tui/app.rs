@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
+use crate::cli::resolve_folder;
 use crate::events::{ArchiveResult, ArchiveStarted, RunEvent, RunSummary, skip_summary};
 use crate::model::{Candidate, Format, OutputKind, VerificationTier};
 
@@ -106,6 +107,16 @@ pub struct App {
     pub completed: usize,
     pub report_path: Option<PathBuf>,
     pub no_archives: bool,
+    /// Root requested while a run is still stopping; applied when it finishes.
+    pub pending_root: Option<PathBuf>,
+    /// Open change-root prompt. While open it captures all key presses.
+    pub root_prompt: Option<RootPrompt>,
+}
+
+#[derive(Debug, Default)]
+pub struct RootPrompt {
+    pub text: String,
+    pub error: Option<String>,
 }
 
 impl App {
@@ -127,6 +138,8 @@ impl App {
             completed: 0,
             report_path: None,
             no_archives: false,
+            pending_root: None,
+            root_prompt: None,
         }
     }
 
@@ -270,6 +283,58 @@ impl App {
         self.rows.get(self.selected)
     }
 
+    pub fn open_root_prompt(&mut self) {
+        self.root_prompt = Some(RootPrompt::default());
+    }
+
+    pub fn close_root_prompt(&mut self) {
+        self.root_prompt = None;
+    }
+
+    pub fn root_prompt_push(&mut self, character: char) {
+        if let Some(prompt) = self.root_prompt.as_mut() {
+            prompt.text.push(character);
+            prompt.error = None;
+        }
+    }
+
+    pub fn root_prompt_backspace(&mut self) {
+        if let Some(prompt) = self.root_prompt.as_mut() {
+            prompt.text.pop();
+            prompt.error = None;
+        }
+    }
+
+    pub fn root_prompt_clear(&mut self) {
+        if let Some(prompt) = self.root_prompt.as_mut() {
+            prompt.text.clear();
+            prompt.error = None;
+        }
+    }
+
+    /// Validate the typed folder. On success the prompt closes and the new
+    /// canonical root is returned; on failure the prompt stays open with the
+    /// reason shown below the input.
+    pub fn submit_root_prompt(&mut self) -> Option<PathBuf> {
+        let text = self.root_prompt.as_ref()?.text.trim().to_owned();
+        if text.is_empty() {
+            self.root_prompt = None;
+            return None;
+        }
+        match resolve_folder(&expand_tilde(&text)) {
+            Ok(path) => {
+                self.root_prompt = None;
+                Some(path)
+            }
+            Err(error) => {
+                if let Some(prompt) = self.root_prompt.as_mut() {
+                    prompt.error = Some(format!("{error:#}"));
+                }
+                None
+            }
+        }
+    }
+
     pub fn select_next(&mut self) {
         if !self.rows.is_empty() {
             self.selected = (self.selected + 1).min(self.rows.len() - 1);
@@ -322,4 +387,24 @@ impl App {
         }
         (clean, partial, failed)
     }
+}
+
+/// Expand a leading `~` so typed folders behave like shell input.
+fn expand_tilde(text: &str) -> PathBuf {
+    if let Some(home) = home_dir() {
+        if text == "~" {
+            return home;
+        }
+        if let Some(rest) = text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\")) {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(text)
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }

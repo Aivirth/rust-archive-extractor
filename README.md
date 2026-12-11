@@ -38,13 +38,29 @@ cargo build --release --no-default-features
 With `--no-default-features`, RAR files are detected but reported as failed
 with a "RAR support was not compiled in" error; every other format still works.
 
+### Disk usage
+
+Cargo never prunes stale artifacts from `target/`, so dependency updates,
+feature switches, and toolchain upgrades keep adding to it. When the build
+directory grows larger than expected:
+
+```sh
+cargo clean -n              # preview what would be deleted
+cargo clean --profile dev   # debug artifacts only, keeps release builds
+cargo clean                 # everything under target/
+```
+
+Downloaded crates live in `~/.cargo/registry`, shared by every Rust project.
+Prune it with `cargo install cargo-cache && cargo cache --autoclean`, or remove
+`~/.cargo/registry/src`; Cargo re-extracts it when needed.
+
 ## Usage
 
 ```text
-archive-extractor [OPTIONS] <INPUT>
+archive-extractor [OPTIONS] [INPUT]
 
 Arguments:
-  <INPUT>  Folder to scan for archives
+  [INPUT]  Folder to scan for archives (default: current folder)
 
 Options:
   -r, --recursive        Scan subdirectories (default: top level only)
@@ -61,6 +77,7 @@ Options:
 Examples:
 
 ```sh
+archive-extractor                         # scan the current folder
 archive-extractor ~/Downloads/incoming
 archive-extractor --recursive --jobs 8 --delete-source ~/archives
 archive-extractor --no-tui --report failures.jsonl ~/archives
@@ -174,7 +191,8 @@ deleted. Checksum-less xz/zstd archives are also kept.
 
 ## TUI
 
-Run without `--no-tui` in a terminal of at least 70×18. The dashboard shows:
+Run without `--no-tui` in a terminal of at least 70×18. If `INPUT` is omitted,
+the current folder is scanned. The dashboard shows:
 
 - a header with the input folder, archive counts, progress, workers, and state;
 - an archive table (name, format, textual status, entries, skipped);
@@ -189,11 +207,18 @@ Keys:
 | Key | Action |
 |---|---|
 | `q`, `Esc`, `Ctrl-C` | Graceful stop; on the summary, exit |
+| `r` | Change the input folder and start a new run |
 | `p` | Pause / resume |
 | `↑`/`↓`, `j`/`k` | Select an archive |
 | `PgUp`/`PgDn` | Jump ten archives |
 | `Home`/`End` | First / last archive |
 | `?` | Toggle help |
+
+Press `r` at any time to change the input folder. Type a path (a leading `~`
+is expanded) and press Enter; Esc cancels. If a run is in progress, it stops
+first and lets in-flight entries finish, then the new run starts with the same
+options. Changing the folder starts a new run, so `--report` is recreated for
+that run.
 
 Stopping lets in-flight entries finish, marks unfinished archives partial,
 keeps their sources, and shows the summary. The summary stays until `q`. A
