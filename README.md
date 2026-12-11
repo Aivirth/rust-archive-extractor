@@ -39,6 +39,12 @@ cargo build --release --no-default-features
 With `--no-default-features`, RAR files are detected but reported as failed
 with a "RAR support was not compiled in" error; every other format still works.
 
+The GitHub Actions workflow in
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) checks formatting,
+Clippy, and the test suite on Linux, then builds the release binary on Linux,
+macOS, and Windows and uploads it as a workflow artifact. The workflow runs on
+pushes to `master`, pull requests, and manual dispatches.
+
 ### Disk usage
 
 Cargo never prunes stale artifacts from `target/`, so dependency updates,

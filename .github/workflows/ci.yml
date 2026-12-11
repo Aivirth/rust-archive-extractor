@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  checks:
+    name: Format, lints, and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy (all features)
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+
+      - name: Clippy (without RAR support)
+        run: cargo clippy --all-targets --no-default-features --locked -- -D warnings
+
+      - name: Test (all features)
+        run: cargo test --all-features --locked
+
+      - name: Test (without RAR support)
+        run: cargo test --no-default-features --locked
+
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            binary: target/release/archive-extractor
+          - os: macos-latest
+            binary: target/release/archive-extractor
+          - os: windows-latest
+            binary: target/release/archive-extractor.exe
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      # The default `rar` feature compiles UnRAR's C++ sources through the
+      # `unrar_sys` crate. The hosted runners ship GCC/Clang/MSVC, so no extra
+      # system packages are needed on any platform.
+      - name: Build release binary
+        run: cargo build --release --locked --all-features
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: archive-extractor-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ matrix.binary }}
+          if-no-files-found: error
+          retention-days: 7
