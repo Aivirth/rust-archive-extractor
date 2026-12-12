@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: write # needed to create tags and releases
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  BIN_NAME: archive-extractor
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build and publish release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Tags are needed so `gh release create --target` and
+          # `--generate-notes` can resolve the pushed commit and history.
+          fetch-depth: 0
+
+      # Required at a minimum by Cargo.toml's `rust-version = "1.93"` and
+      # edition 2024; the default runner toolchain is not guaranteed to be new
+      # enough.
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Read version from Cargo.toml
+        run: |
+          VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          echo "TAG=v$VERSION" >> "$GITHUB_ENV"
+
+      - name: Check whether this version is already released
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "EXISTS=true" >> "$GITHUB_ENV"
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "TAG_EXISTS=true" >> "$GITHUB_ENV"
+          fi
+
+      # Keep test and build flags in sync with ci.yml. The default `rar`
+      # feature compiles UnRAR's C++ sources; the runner ships GCC, so no
+      # extra system packages are needed.
+      - name: Test and build
+        if: env.EXISTS != 'true'
+        run: |
+          cargo test --all-features --locked
+          cargo build --release --locked --all-features
+
+      - name: Package and publish
+        if: env.EXISTS != 'true'
+        run: |
+          ARCHIVE="$BIN_NAME-$TAG-linux-x86_64.tar.gz"
+          tar -czf "$ARCHIVE" -C target/release "$BIN_NAME"
+          if [ "$TAG_EXISTS" = "true" ]; then
+            # The tag already exists (e.g. a previously interrupted run):
+            # `--target` is rejected for existing tags, so attach the release
+            # to the tag as-is.
+            gh release create "$TAG" "$ARCHIVE" --verify-tag \
+              --title "$TAG" --generate-notes
+          else
+            gh release create "$TAG" "$ARCHIVE" --target "$GITHUB_SHA" \
+              --title "$TAG" --generate-notes
+          fi
